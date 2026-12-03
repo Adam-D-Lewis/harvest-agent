@@ -5,12 +5,14 @@ Uses PydanticAI's TestModel to avoid hitting a real LLM provider.
 
 from datetime import date
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+from pydantic_ai import ModelAPIError
 from pydantic_ai.models.test import TestModel
 
 from harvest_agent import tools
-from harvest_agent.agent import _build_agent
+from harvest_agent.agent import _build_agent, run_repl
 from harvest_agent.config import Config
 from harvest_agent.project_index import ProjectInfo
 
@@ -110,3 +112,31 @@ def test_agent_build_threads_config_path_into_system_prompt():
     assert str(fake_path) in rendered
     assert "## Your preferences file" in rendered
     tools.configure()  # reset
+
+
+def test_repl_survives_model_error(tmp_path, capsys):
+    """A failed model request (e.g. the local server is down) is reported, the
+    entry diff still runs, and the REPL keeps going with its history intact
+    instead of dying with a traceback."""
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("")
+    ok = SimpleNamespace(output="Logged it.", new_messages=lambda: [], all_messages=lambda: ["msg"])
+    fake_agent = SimpleNamespace(
+        model="test-model",
+        run_sync=MagicMock(side_effect=[ModelAPIError("test-model", "Connection error."), ok]),
+    )
+    with patch("harvest_agent.agent.default_config_path", return_value=config_path), \
+         patch("harvest_agent.agent.load_config", return_value=Config()), \
+         patch("harvest_agent.agent._build_agent", return_value=fake_agent), \
+         patch("harvest_agent.agent.fetch_recent_entries", return_value=[]), \
+         patch("harvest_agent.agent.format_changes", side_effect=["+0.5h Admin", ""]), \
+         patch("builtins.input", side_effect=["log 1h", "log 1h", "quit"]):
+        assert run_repl() == 0
+    out = capsys.readouterr().out
+    error = "[error] Model request failed (test-model): Connection error."
+    assert error in out
+    # Writes made before the failure are still surfaced, ahead of the error.
+    assert out.index("+0.5h Admin") < out.index(error)
+    # The retry ran with the pre-failure history and its reply was shown.
+    assert fake_agent.run_sync.call_args_list[1].kwargs["message_history"] == []
+    assert "Agent> Logged it." in out

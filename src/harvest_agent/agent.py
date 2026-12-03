@@ -5,7 +5,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, AgentRunError
 
 from harvest_agent import tools
 from harvest_agent.config import Config, ConfigError, default_config_path, load_config
@@ -214,15 +214,25 @@ def run_repl() -> int:
         # weak models can't bypass it.
         snapshot_today = date.today()
         before_entries = fetch_recent_entries(snapshot_today)
-        result = agent.run_sync(user_input, message_history=message_history)
-        if debug:
-            debug_lines = _format_debug_messages(result.new_messages())
-            if debug_lines:
-                print("\n[debug]")
-                print(debug_lines)
-        message_history = result.all_messages()
+        try:
+            result = agent.run_sync(user_input, message_history=message_history)
+        except AgentRunError as e:
+            # Model server down, an HTTP error, or the model misbehaving past
+            # its retries. Report it and keep the session (and its history)
+            # alive so the user can retry instead of losing everything.
+            reply = f"[error] Model request failed ({_describe_model(agent.model)}): {e}"
+        else:
+            if debug:
+                debug_lines = _format_debug_messages(result.new_messages())
+                if debug_lines:
+                    print("\n[debug]")
+                    print(debug_lines)
+            message_history = result.all_messages()
+            reply = f"Agent> {result.output}"
+        # Diff even after a failure: tool calls made before it may already
+        # have written to Harvest.
         after_entries = fetch_recent_entries(snapshot_today)
         changes = format_changes(before_entries, after_entries)
         if changes:
             print(f"\n{changes}")
-        print(f"\nAgent> {result.output}\n")
+        print(f"\n{reply}\n")
